@@ -2,9 +2,12 @@
 // while the rest of the site uses MAL ids from Jikan.
 
 const BUILD_KUHI_URL = process.env.NEXT_PUBLIC_KUHI_API_URL ?? "http://127.0.0.1:8000";
+const KUHI_GIST_ID = process.env.NEXT_PUBLIC_KUHI_GIST_ID ?? "c76e438597e71a3cdf387c0d355f56cc";
+const KUHI_GIST_OWNER = process.env.NEXT_PUBLIC_KUHI_GIST_OWNER ?? "tenwenshean";
+const KUHI_GIST_FILE = "kuhi-url.json";
 
 // The kuhi machine's tunnel address changes on restart, so it publishes the
-// current one to Supabase (app_config) and the site looks it up at runtime.
+// current one to a GitHub Gist and the site looks it up at runtime.
 // The build-time value is only a fallback, or what local dev uses.
 let KUHI_API_URL = BUILD_KUHI_URL;
 let basePromise: Promise<string> | null = null;
@@ -13,6 +16,47 @@ const BASE_CACHE_MS = 2 * 60 * 1000;
 
 function isLocal(url: string) {
   return /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(url);
+}
+
+function parseKuhiUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { url?: unknown };
+    if (typeof parsed.url === "string" && /^https:\/\/[a-z0-9.-]+$/.test(parsed.url)) {
+      return parsed.url;
+    }
+  } catch {}
+  return null;
+}
+
+async function fetchKuhiGistUrl(): Promise<string | null> {
+  // Primary: GitHub Gist API (no raw CDN staleness)
+  try {
+    const response = await fetch(`https://api.github.com/gists/${KUHI_GIST_ID}`, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (response.ok) {
+      const data = (await response.json()) as {
+        files?: Record<string, { content?: string }>;
+      };
+      const url = parseKuhiUrl(data.files?.[KUHI_GIST_FILE]?.content);
+      if (url) return url;
+    }
+  } catch {}
+
+  // Fallback: raw gist URL in case GitHub API rate-limits an IP
+  try {
+    const response = await fetch(
+      `https://gist.githubusercontent.com/${KUHI_GIST_OWNER}/${KUHI_GIST_ID}/raw/${KUHI_GIST_FILE}?t=${Date.now()}`,
+      { signal: AbortSignal.timeout(2500) }
+    );
+    if (response.ok) {
+      return parseKuhiUrl(await response.text());
+    }
+  } catch {}
+
+  return null;
 }
 
 async function lookUpKuhiBase(): Promise<string> {
@@ -26,25 +70,12 @@ async function lookUpKuhiBase(): Promise<string> {
     if (cached && Date.now() - cached.savedAt < BASE_CACHE_MS) return cached.url;
   } catch {}
 
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key =
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!supabaseUrl || !key) return BUILD_KUHI_URL;
+  const url = await fetchKuhiGistUrl();
+  if (!url) return BUILD_KUHI_URL;
   try {
-    const response = await fetch(
-      `${supabaseUrl}/rest/v1/app_config?key=eq.kuhi_api_url&select=value`,
-      { headers: { apikey: key }, signal: AbortSignal.timeout(2500) }
-    );
-    const rows: { value: string }[] = response.ok ? await response.json() : [];
-    const url = rows[0]?.value;
-    if (!url) return BUILD_KUHI_URL;
-    try {
-      sessionStorage.setItem(BASE_CACHE_KEY, JSON.stringify({ url, savedAt: Date.now() }));
-    } catch {}
-    return url;
-  } catch {
-    return BUILD_KUHI_URL;
-  }
+    sessionStorage.setItem(BASE_CACHE_KEY, JSON.stringify({ url, savedAt: Date.now() }));
+  } catch {}
+  return url;
 }
 
 // resolves the kuhi address once per page; call before building any kuhi URL
